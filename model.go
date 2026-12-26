@@ -77,7 +77,10 @@ func (p *modelPool) reserve() *reservation {
 }
 
 func (p *modelPool) supervise(ctx context.Context, index int, cfg config) {
+	defer reportSentryPanic()
+	var lastStartupFailure string
 	for ctx.Err() == nil {
+		ready := false
 		proc, err := launchModel(cfg)
 		if err == nil {
 			startup, cancel := context.WithTimeout(ctx, cfg.startupTimeout)
@@ -88,6 +91,8 @@ func (p *modelPool) supervise(ctx context.Context, index int, cfg config) {
 				err = errors.New("invalid model readiness response")
 			}
 			if err == nil {
+				ready = true
+				lastStartupFailure = ""
 				p.mu.Lock()
 				p.slots[index].process = proc
 				p.mu.Unlock()
@@ -96,19 +101,41 @@ func (p *modelPool) supervise(ctx context.Context, index int, cfg config) {
 				select {
 				case <-ctx.Done():
 				case <-proc.exited:
+					// An active exchange reports its own failure before retiring the process.
+					proc.exchangeMu.Lock()
+					if !proc.retired.Load() {
+						err = proc.waitErr
+						if err == nil {
+							err = errors.New("model process exited unexpectedly")
+						}
+					}
+					proc.exchangeMu.Unlock()
 				}
 				p.mu.Lock()
 				p.slots[index].process = nil
 				p.mu.Unlock()
-				err = errors.New("model process exited")
 			}
 			proc.kill()
 			<-proc.exited
+			// Let the current exchange read any final response before closing its pipe.
+			proc.exchangeMu.Lock()
+			proc.outputFile.Close()
+			proc.exchangeMu.Unlock()
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		log.Printf("model worker %d unavailable, retrying in 3s: %v", index+1, err)
+		if err == nil {
+			log.Printf("model worker %d retired, restarting in 3s", index+1)
+		} else {
+			log.Printf("model worker %d unavailable, retrying in 3s: %v", index+1, err)
+			if ready {
+				reportError(ctx, "model_exit", err)
+			} else if failure := sentryError(err).Error(); failure != lastStartupFailure {
+				reportError(ctx, "model_startup", err)
+				lastStartupFailure = failure
+			}
+		}
 		timer := time.NewTimer(3 * time.Second)
 		select {
 		case <-ctx.Done():
@@ -120,17 +147,34 @@ func (p *modelPool) supervise(ctx context.Context, index int, cfg config) {
 }
 
 type modelProcess struct {
-	cmd     *exec.Cmd
-	input   *os.File
-	output  *bufio.Reader
-	exited  chan struct{}
-	retired atomic.Bool
+	cmd        *exec.Cmd
+	input      *os.File
+	output     *bufio.Reader
+	outputFile *os.File
+	exchangeMu sync.Mutex
+	exited     chan struct{}
+	waitErr    error // Read only after exited is closed.
+	retired    atomic.Bool
 }
 
 type workerResponse struct {
-	Ready  bool    `json:"ready"`
-	Genres []genre `json:"genres"`
-	Error  string  `json:"error"`
+	Ready   bool          `json:"ready"`
+	Genres  []genre       `json:"genres"`
+	Error   string        `json:"error"`
+	Failure *modelFailure `json:"failure"`
+}
+
+type modelFailure struct {
+	Type   string `json:"type"`
+	Frames []struct {
+		File     string `json:"file"`
+		Function string `json:"function"`
+		Line     int    `json:"line"`
+	} `json:"frames"`
+}
+
+func (e *modelFailure) Error() string {
+	return "model worker raised " + e.Type
 }
 
 func launchModel(cfg config) (*modelProcess, error) {
@@ -154,16 +198,17 @@ func launchModel(cfg config) (*modelProcess, error) {
 		return nil, err
 	}
 	proc := &modelProcess{
-		cmd:    cmd,
-		input:  writeInput,
-		output: bufio.NewReaderSize(readOutput, 128<<10),
-		exited: make(chan struct{}),
+		cmd:        cmd,
+		input:      writeInput,
+		output:     bufio.NewReaderSize(readOutput, 128<<10),
+		outputFile: readOutput,
+		exited:     make(chan struct{}),
 	}
 	go func() {
-		_ = cmd.Wait()
-		close(proc.exited)
+		defer reportSentryPanic()
+		proc.waitErr = cmd.Wait()
 		writeInput.Close()
-		readOutput.Close()
+		close(proc.exited)
 	}()
 	return proc, nil
 }
@@ -190,6 +235,8 @@ func (p *modelProcess) kill() {
 // one WAV path and read one reply. A canceled exchange retires the process so
 // inference cannot continue past the deadline or leave a stale reply in the pipe.
 func (p *modelProcess) exchange(ctx context.Context, path string) (workerResponse, error) {
+	p.exchangeMu.Lock()
+	defer p.exchangeMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return workerResponse{}, err
 	}
@@ -199,6 +246,7 @@ func (p *modelProcess) exchange(ctx context.Context, path string) (workerRespons
 	}
 	done := make(chan result, 1)
 	go func() {
+		defer reportSentryPanic()
 		reply, err := p.call(path)
 		done <- result{reply, err}
 	}()
@@ -228,6 +276,9 @@ func (p *modelProcess) call(path string) (workerResponse, error) {
 	var reply workerResponse
 	if err := json.Unmarshal(line, &reply); err != nil {
 		return workerResponse{}, errors.New("invalid model worker response")
+	}
+	if reply.Failure != nil {
+		return workerResponse{}, reply.Failure
 	}
 	return reply, nil
 }

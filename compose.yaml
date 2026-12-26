@@ -23,6 +23,10 @@ services:
       GENRE_REQUEST_TIMEOUT_SECONDS: "${GENRE_REQUEST_TIMEOUT_SECONDS:-120}"
       GENRE_MODEL_STARTUP_TIMEOUT_SECONDS: "${GENRE_MODEL_STARTUP_TIMEOUT_SECONDS:-90}"
       GENRE_RETRY_AFTER_SECONDS: "${GENRE_RETRY_AFTER_SECONDS:-5}"
+      SENTRY_DSN: "${SENTRY_DSN:-}"
+      SENTRY_ENVIRONMENT: "${SENTRY_ENVIRONMENT:-production}"
+      SENTRY_RELEASE: "${SENTRY_RELEASE:-}"
+      SENTRY_TRACES_SAMPLE_RATE: "${SENTRY_TRACES_SAMPLE_RATE:-}"
     volumes:
       - type: bind
         source: "${GENRE_MODELS_PATH:-./models}"
@@ -32,6 +36,7 @@ services:
           create_host_path: false
     networks:
       - esketit-genre
+      - sentry-egress
     healthcheck:
       test: ["CMD", "python3.12", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).close()"]
       interval: 10s
@@ -43,3 +48,5 @@ networks:
   esketit-genre:
     external: true
     name: esketit-genre
+  sentry-egress:
+    driver: bridge

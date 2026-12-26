@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	sentryhttp "github.com/getsentry/sentry-go/http"
 )
 
 const modelVersion = "discogs-effnet-bs64-1+genre_discogs400-discogs-effnet-1"
@@ -55,9 +57,10 @@ func newHandler(cfg config, pool inferencePool, decode func(context.Context, str
 	token := sha256.Sum256([]byte(cfg.token))
 	cfg.token = ""
 	s := service{cfg: cfg, token: token, pool: pool, decode: decode}
+	monitor := sentryhttp.New(sentryhttp.Options{Repanic: true})
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.health)
-	mux.HandleFunc("POST /v1/detect-genre", s.detect)
+	mux.HandleFunc("GET /healthz", monitor.HandleFunc(s.health))
+	mux.HandleFunc("POST /v1/detect-genre", monitor.HandleFunc(s.detect))
 	return mux
 }
 
@@ -117,21 +120,34 @@ func (s service) detect(w http.ResponseWriter, r *http.Request) {
 
 	dir, err := os.MkdirTemp("", "detect-genre-")
 	if err != nil {
+		reportError(ctx, "create_upload_directory", err)
 		reject(http.StatusInternalServerError, "internal_error", "Temporary storage is unavailable")
 		return
 	}
-	defer os.RemoveAll(dir)
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			reportError(ctx, "remove_upload_directory", err)
+		}
+	}()
 	input := filepath.Join(dir, "upload.mp3")
 	audio, err := os.OpenFile(input, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
+		reportError(ctx, "create_upload", err)
 		reject(http.StatusInternalServerError, "internal_error", "Temporary storage is unavailable")
 		return
 	}
 	n, copyErr := io.Copy(audio, http.MaxBytesReader(w, r.Body, s.cfg.maxInputBytes))
 	closeErr := audio.Close()
+	if closeErr != nil {
+		reportError(ctx, "close_upload", closeErr)
+	}
 	var tooLarge *http.MaxBytesError
 	var netErr net.Error
 	var fileErr *os.PathError
+	fileWriteFailed := errors.As(copyErr, &fileErr)
+	if fileWriteFailed {
+		reportError(ctx, "write_upload", copyErr)
+	}
 	switch {
 	case errors.As(copyErr, &tooLarge):
 		reject(http.StatusRequestEntityTooLarge, "input_too_large", "MP3 exceeds the upload size limit")
@@ -139,7 +155,7 @@ func (s service) detect(w http.ResponseWriter, r *http.Request) {
 	case (errors.As(copyErr, &netErr) && netErr.Timeout()) || errors.Is(ctx.Err(), context.DeadlineExceeded):
 		reject(http.StatusRequestTimeout, "upload_timeout", "MP3 upload exceeded the request deadline")
 		return
-	case closeErr != nil || errors.As(copyErr, &fileErr):
+	case closeErr != nil || fileWriteFailed:
 		reject(http.StatusInternalServerError, "internal_error", "Temporary storage is unavailable")
 		return
 	case copyErr != nil:
@@ -154,10 +170,14 @@ func (s service) detect(w http.ResponseWriter, r *http.Request) {
 	if err := s.decode(ctx, input, wav, s.cfg.maxAudioSec); err != nil {
 		switch {
 		case ctx.Err() != nil:
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				reportError(ctx, "decode_audio", ctx.Err())
+			}
 			writeError(w, http.StatusGatewayTimeout, "analysis_timeout", "Audio analysis exceeded the request deadline")
 		case errors.Is(err, errInvalidAudio):
 			writeError(w, http.StatusUnprocessableEntity, "invalid_audio", "Could not decode a valid MP3 stream")
 		default:
+			reportError(ctx, "decode_audio", err)
 			writeError(w, http.StatusInternalServerError, "internal_error", "Audio decoder is unavailable")
 		}
 		return
@@ -165,12 +185,16 @@ func (s service) detect(w http.ResponseWriter, r *http.Request) {
 	genres, err := slot.predict(ctx, wav)
 	switch {
 	case ctx.Err() != nil:
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			reportError(ctx, "predict_genre", ctx.Err())
+		}
 		writeError(w, http.StatusGatewayTimeout, "analysis_timeout", "Audio analysis exceeded the request deadline")
 	case errors.Is(err, errAudioTooLong):
 		writeError(w, http.StatusRequestEntityTooLarge, "audio_too_long", "Decoded audio exceeds the duration limit")
 	case errors.Is(err, errAudioTooShort):
 		writeError(w, http.StatusUnprocessableEntity, "audio_too_short", "MP3 must contain at least 2.1 seconds of decodable audio")
 	case err != nil:
+		reportError(ctx, "predict_genre", err)
 		s.unavailable(w, "model_unavailable", "The model worker could not complete the analysis")
 	default:
 		writeJSON(w, http.StatusOK, detection{ModelVersion: modelVersion, Genres: genres})

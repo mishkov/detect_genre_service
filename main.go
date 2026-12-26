@@ -11,15 +11,28 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/getsentry/sentry-go"
 )
 
 func main() {
+	if err := initializeSentry(); err != nil {
+		log.Printf("Sentry initialization failed: %v", err)
+	}
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run() error {
+func run() (runErr error) {
+	defer sentry.Flush(sentryFlushTimeout)
+	defer reportSentryPanic()
+	defer func() {
+		if runErr != nil {
+			reportError(context.Background(), "service", runErr)
+		}
+	}()
+
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
@@ -51,7 +64,9 @@ func run() error {
 	}
 	stopped := make(chan error, 1)
 	go func() {
+		defer reportSentryPanic()
 		log.Printf("listening on %s with %d inference worker(s)", listener.Addr(), cfg.concurrency)
+		sentry.NewLogger(ctx).Info().Emit("Genre detection service listening")
 		stopped <- server.Serve(listener)
 	}()
 
@@ -62,6 +77,7 @@ func run() error {
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdown); err != nil {
+			reportError(shutdown, "http_shutdown", err)
 			_ = server.Close()
 		}
 		if err := <-stopped; !errors.Is(err, http.ErrServerClosed) {

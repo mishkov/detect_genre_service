@@ -41,6 +41,14 @@ The Compose service listens on port 8080 inside the `esketit-genre` bridge. It p
 
 The shared bridge is external to this Compose project and survives `docker compose down`. If Esketit has joined it, keep the bridge in place even when the detector is absent.
 
+### Sentry error reporting
+
+Set `SENTRY_DSN` in the detector's `.env` to the client DSN from the [detect-genre-service project](https://mishel.sentry.io/settings/projects/detect-genre-service/keys/). Docker Compose gives the detector outbound HTTPS access through its own bridge. If the VPS filters egress, allow TCP 443 to the DSN hostname.
+
+Events cover service startup failures, request panics, temporary storage and decoding errors, analysis timeouts, worker exceptions, and unexpected worker exits. The detector sends a lifecycle log on startup and samples `POST /v1/detect-genre` traces. Telemetry includes operation names and stack locations. Audio, request URLs and headers, and Python exception messages stay out of Sentry.
+
+Set `SENTRY_RELEASE` to the deployed revision, for example `detect-genre-service@<git-sha>`. The Compose environment defaults to `production` and samples 10% of inference traces. Native runs default to `development` and sample every inference trace. Set `SENTRY_TRACES_SAMPLE_RATE=0` to disable tracing or leave `SENTRY_DSN` empty to disable Sentry.
+
 ### Esketit backend settings
 
 Set these in `/opt/esketit-compose/server.env` and apply them using Esketit's normal deployment workflow. Use the actual value from the detector's `.env` and restrict access to both files.

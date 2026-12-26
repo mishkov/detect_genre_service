@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import traceback
 import wave
 
 
@@ -18,21 +19,38 @@ def main():
         os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
         os.environ.setdefault("OMP_NUM_THREADS", "1")
 
-        model_dir = Path(sys.argv[1])
-        max_seconds = int(sys.argv[2])
-        model = DiscogsModel(model_dir)
-        send(protocol, {"ready": True})
+        try:
+            serve(protocol)
+        except Exception as error:
+            # Report the exception type and source location across the private pipe.
+            # Exception messages and locals can contain file paths or audio data.
+            frames = traceback.extract_tb(error.__traceback__, limit=-16)
+            send(protocol, {"failure": {
+                "type": type(error).__name__,
+                "frames": [
+                    {"file": Path(frame.filename).name, "function": frame.name, "line": frame.lineno}
+                    for frame in frames
+                ],
+            }})
+            raise
 
-        for line in sys.stdin:
-            path = json.loads(line)["path"]
-            with wave.open(path, "rb") as wav:
-                frames, rate = wav.getnframes(), wav.getframerate()
-            if frames > rate * max_seconds:
-                send(protocol, {"error": "audio_too_long"})
-            elif frames * 10 < rate * 21:
-                send(protocol, {"error": "audio_too_short"})
-            else:
-                send(protocol, {"genres": model.predict(path)})
+
+def serve(protocol):
+    model_dir = Path(sys.argv[1])
+    max_seconds = int(sys.argv[2])
+    model = DiscogsModel(model_dir)
+    send(protocol, {"ready": True})
+
+    for line in sys.stdin:
+        path = json.loads(line)["path"]
+        with wave.open(path, "rb") as wav:
+            frames, rate = wav.getnframes(), wav.getframerate()
+        if frames > rate * max_seconds:
+            send(protocol, {"error": "audio_too_long"})
+        elif frames * 10 < rate * 21:
+            send(protocol, {"error": "audio_too_short"})
+        else:
+            send(protocol, {"genres": model.predict(path)})
 
 
 def send(protocol, value):
