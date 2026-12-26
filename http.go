@@ -1,0 +1,206 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const modelVersion = "discogs-effnet-bs64-1+genre_discogs400-discogs-effnet-1"
+
+type genre struct {
+	Label string  `json:"label"`
+	Score float64 `json:"score"`
+}
+
+type detection struct {
+	ModelVersion string  `json:"model_version"`
+	Genres       []genre `json:"genres"`
+}
+
+type apiError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type reservation struct {
+	predict func(context.Context, string) ([]genre, error)
+	release func()
+}
+
+type inferencePool interface {
+	ready() bool
+	reserve() *reservation
+}
+
+type service struct {
+	cfg    config
+	token  [sha256.Size]byte
+	pool   inferencePool
+	decode func(context.Context, string, string, int) error
+}
+
+func newHandler(cfg config, pool inferencePool, decode func(context.Context, string, string, int) error) http.Handler {
+	token := sha256.Sum256([]byte(cfg.token))
+	cfg.token = ""
+	s := service{cfg: cfg, token: token, pool: pool, decode: decode}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("POST /v1/detect-genre", s.detect)
+	return mux
+}
+
+func (s service) health(w http.ResponseWriter, _ *http.Request) {
+	if !s.pool.ready() {
+		s.unavailable(w, "model_unavailable", "No model worker is ready")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready", "model_version": modelVersion})
+}
+
+func (s service) detect(w http.ResponseWriter, r *http.Request) {
+	// Flush early rejections without waiting for net/http to drain the upload.
+	reject := func(status int, code, message string) {
+		w.Header().Set("Connection", "close")
+		writeError(w, status, code, message)
+	}
+	if !s.authorized(r.Header.Values("Authorization")) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		reject(http.StatusUnauthorized, "unauthorized", "A valid bearer token is required")
+		return
+	}
+	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	encoding := r.Header.Values("Content-Encoding")
+	if err != nil || contentType != "audio/mpeg" ||
+		(len(encoding) != 0 && (len(encoding) != 1 || !strings.EqualFold(encoding[0], "identity"))) {
+		reject(http.StatusUnsupportedMediaType, "unsupported_media_type", "Send raw MP3 bytes with Content-Type audio/mpeg")
+		return
+	}
+	if r.ContentLength > s.cfg.maxInputBytes {
+		reject(http.StatusRequestEntityTooLarge, "input_too_large", "MP3 exceeds the upload size limit")
+		return
+	}
+	if r.ContentLength == 0 {
+		reject(http.StatusBadRequest, "empty_body", "MP3 request body is empty")
+		return
+	}
+
+	slot := s.pool.reserve()
+	if slot == nil {
+		w.Header().Set("Connection", "close")
+		if s.pool.ready() {
+			s.unavailable(w, "busy", "All inference workers are busy")
+		} else {
+			s.unavailable(w, "model_unavailable", "No model worker is ready")
+		}
+		return
+	}
+	defer slot.release()
+
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.requestTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(deadline)
+	defer controller.SetReadDeadline(time.Time{})
+
+	dir, err := os.MkdirTemp("", "detect-genre-")
+	if err != nil {
+		reject(http.StatusInternalServerError, "internal_error", "Temporary storage is unavailable")
+		return
+	}
+	defer os.RemoveAll(dir)
+	input := filepath.Join(dir, "upload.mp3")
+	audio, err := os.OpenFile(input, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		reject(http.StatusInternalServerError, "internal_error", "Temporary storage is unavailable")
+		return
+	}
+	n, copyErr := io.Copy(audio, http.MaxBytesReader(w, r.Body, s.cfg.maxInputBytes))
+	closeErr := audio.Close()
+	var tooLarge *http.MaxBytesError
+	var netErr net.Error
+	var fileErr *os.PathError
+	switch {
+	case errors.As(copyErr, &tooLarge):
+		reject(http.StatusRequestEntityTooLarge, "input_too_large", "MP3 exceeds the upload size limit")
+		return
+	case (errors.As(copyErr, &netErr) && netErr.Timeout()) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+		reject(http.StatusRequestTimeout, "upload_timeout", "MP3 upload exceeded the request deadline")
+		return
+	case closeErr != nil || errors.As(copyErr, &fileErr):
+		reject(http.StatusInternalServerError, "internal_error", "Temporary storage is unavailable")
+		return
+	case copyErr != nil:
+		reject(http.StatusBadRequest, "invalid_body", "Could not read the MP3 request body")
+		return
+	case n == 0:
+		writeError(w, http.StatusBadRequest, "empty_body", "MP3 request body is empty")
+		return
+	}
+
+	wav := filepath.Join(dir, "decoded.wav")
+	if err := s.decode(ctx, input, wav, s.cfg.maxAudioSec); err != nil {
+		switch {
+		case ctx.Err() != nil:
+			writeError(w, http.StatusGatewayTimeout, "analysis_timeout", "Audio analysis exceeded the request deadline")
+		case errors.Is(err, errInvalidAudio):
+			writeError(w, http.StatusUnprocessableEntity, "invalid_audio", "Could not decode a valid MP3 stream")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal_error", "Audio decoder is unavailable")
+		}
+		return
+	}
+	genres, err := slot.predict(ctx, wav)
+	switch {
+	case ctx.Err() != nil:
+		writeError(w, http.StatusGatewayTimeout, "analysis_timeout", "Audio analysis exceeded the request deadline")
+	case errors.Is(err, errAudioTooLong):
+		writeError(w, http.StatusRequestEntityTooLarge, "audio_too_long", "Decoded audio exceeds the duration limit")
+	case errors.Is(err, errAudioTooShort):
+		writeError(w, http.StatusUnprocessableEntity, "audio_too_short", "MP3 must contain at least 2.1 seconds of decodable audio")
+	case err != nil:
+		s.unavailable(w, "model_unavailable", "The model worker could not complete the analysis")
+	default:
+		writeJSON(w, http.StatusOK, detection{ModelVersion: modelVersion, Genres: genres})
+	}
+}
+
+func (s service) authorized(headers []string) bool {
+	if len(headers) != 1 {
+		return false
+	}
+	scheme, token, ok := strings.Cut(headers[0], " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
+		return false
+	}
+	candidate := sha256.Sum256([]byte(token))
+	return subtle.ConstantTimeCompare(candidate[:], s.token[:]) == 1
+}
+
+func (s service) unavailable(w http.ResponseWriter, code, message string) {
+	w.Header().Set("Retry-After", strconv.Itoa(s.cfg.retryAfter))
+	writeError(w, http.StatusServiceUnavailable, code, message)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]apiError{"error": {Code: code, Message: message}})
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}

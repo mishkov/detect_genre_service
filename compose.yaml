@@ -1,0 +1,45 @@
+name: detect-genre-service
+
+services:
+  detect-genre-service:
+    image: detect-genre-service:local
+    build: .
+    platform: linux/amd64
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 10s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: "${GENRE_CPUS:-2.0}"
+    mem_limit: "${GENRE_MEMORY_LIMIT:-3g}"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=${GENRE_TMPFS_SIZE:-512m},mode=1777
+    environment:
+      GENRE_SERVICE_TOKEN: "${GENRE_SERVICE_TOKEN:?set GENRE_SERVICE_TOKEN in .env}"
+      GENRE_CONCURRENCY: "${GENRE_CONCURRENCY:-1}"
+      GENRE_MAX_INPUT_BYTES: "${GENRE_MAX_INPUT_BYTES:-33554432}"
+      GENRE_MAX_AUDIO_SECONDS: "${GENRE_MAX_AUDIO_SECONDS:-600}"
+      GENRE_REQUEST_TIMEOUT_SECONDS: "${GENRE_REQUEST_TIMEOUT_SECONDS:-120}"
+      GENRE_MODEL_STARTUP_TIMEOUT_SECONDS: "${GENRE_MODEL_STARTUP_TIMEOUT_SECONDS:-90}"
+      GENRE_RETRY_AFTER_SECONDS: "${GENRE_RETRY_AFTER_SECONDS:-5}"
+    volumes:
+      - type: bind
+        source: "${GENRE_MODELS_PATH:-./models}"
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - esketit-genre
+    healthcheck:
+      test: ["CMD", "python3.12", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      start_period: 90s
+      retries: 3
+
+networks:
+  esketit-genre:
+    external: true
+    name: esketit-genre

@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+/.venv/
+/models/
+/bin/
+/.smoke/
+__pycache__/
+*.pb
