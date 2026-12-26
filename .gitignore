@@ -7,3 +7,5 @@
 /.smoke/
 __pycache__/
 *.pb
+
+.DS_Store
