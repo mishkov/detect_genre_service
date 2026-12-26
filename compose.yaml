@@ -2,7 +2,7 @@ name: detect-genre-service
 
 services:
   detect-genre-service:
-    image: detect-genre-service:local
+    image: "${GENRE_IMAGE:-ghcr.io/mishkov/detect-genre-service:latest}"
     build: .
     platform: linux/amd64
     init: true
@@ -48,6 +48,6 @@ services:
 networks:
   esketit-genre:
     external: true
-    name: esketit-genre
+    name: "${GENRE_COMPOSE_NETWORK:-esketit-genre}"
   sentry-egress:
     driver: bridge

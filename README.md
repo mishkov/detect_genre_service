@@ -4,42 +4,47 @@ A standalone, stateless HTTP service for Esketit Music. It takes an MP3 and retu
 
 ## Install on the VPS
 
-Use Docker Engine with Docker Compose v2 on a Linux x86-64 host. Place this checkout at `/opt/detect-genre-service` and run the commands below from that directory.
+Run these commands on an Ubuntu 24.04 x86-64 VPS.
 
-1. Put the three version-1 model files listed below in `models/`, readable by container UID `10001`. Use `GENRE_MODELS_PATH` in `.env` to mount a different host directory.
-2. Create the private network and generate the integration secret once. This preserves an existing `.env`. Store the generated value in Esketit's environment file as described below.
+```bash
+sudo apt update &&
+  sudo apt install -y docker.io docker-buildx docker-compose-v2 git python3 curl openssl &&
+  git clone https://github.com/mishkov/detect-genre-service.git &&
+  cd detect-genre-service &&
+  sudo ./deploy/compose.sh install
+```
 
-   ```sh
-   docker network inspect esketit-genre >/dev/null 2>&1 ||
-     docker network create --internal esketit-genre
+The installer downloads and verifies missing [model files](#model-files-and-runtime) and saves a shared token in `.env` on the first run. It pulls `ghcr.io/mishkov/detect-genre-service:latest` and waits for the models to be ready. Use `install --build` to build from the checkout.
 
-   if [ ! -e .env ]; then
-     (umask 077; set -C
-      token=$(openssl rand -hex 32) &&
-        printf 'GENRE_SERVICE_TOKEN=%s\n' "$token" > .env)
-   fi
-   ```
+For a private package, sign in first with `sudo docker login ghcr.io`. [GHCR authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)
 
-3. Build and start the detector, waiting for the model health check to pass.
+### Connect the Esketit backend
 
-   ```sh
-   docker compose up -d --build --wait --wait-timeout 180
-   ```
+For a same-VPS setup, install the Esketit backend first. The detector installer joins the backend's existing Docker network.
 
-The Compose service listens on port 8080 inside the `esketit-genre` bridge. It publishes zero host ports and needs no Caddy configuration. Compose mounts the weights read-only, runs the process as a non-root user, and puts uploads and temporary PCM on a memory-backed filesystem. Keep `.env` across restarts and upgrades.
+Add these settings to the backend's environment. The backend's Compose installer uses `/opt/esketit-compose/server.env` by default. If you set `ESKETIT_COMPOSE_DIR`, edit `server.env` in that directory.
 
-### Operate the detector independently
+```dotenv
+GENRE_SERVICE_URL=http://detect-genre-service:8080
+GENRE_SERVICE_TOKEN=<token from the detector's .env>
+```
 
-| Action | Command |
-| --- | --- |
-| Start an existing installation | `docker compose up -d --wait --wait-timeout 180` |
-| Check container and model readiness | `docker compose ps` |
-| Read logs | `docker compose logs --tail=100 detect-genre-service` |
-| Stop | `docker compose stop` |
-| Remove detector containers | `docker compose down` |
-| Deploy an updated checkout | `docker compose build --pull && docker compose up -d --wait --wait-timeout 180` |
+For a Compose deployment, rerun the installer from the backend checkout with your existing public address to apply the settings.
 
-The shared bridge is external to this Compose project and survives `docker compose down`. If Esketit has joined it, keep the bridge in place even when the detector is absent.
+```bash
+sudo ./deploy/compose.sh install music.example.com
+```
+
+The detector listens on port 8080 inside Docker. If you installed it first, rerun the detector's `install` after the backend is up. Backend deployments with a custom Compose project name can join the detector's fallback bridge using the backend's `--genre-network` option. For a detector on a separate host, set `GENRE_SERVICE_URL` to its private HTTPS base URL.
+
+### Status and updates
+
+```bash
+sudo ./deploy/compose.sh status
+sudo ./deploy/compose.sh update
+```
+
+Pushes to `main` trigger GitHub Actions to publish a Linux x86-64 image tagged `sha-<commit>` and update `latest` for the current tip of `main`. Set `GENRE_IMAGE` in `.env` to deploy a specific tag, or use `update --build` to rebuild from the checkout. Use `sudo docker compose logs --tail=100` to read logs and `sudo docker compose stop` to stop the detector.
 
 ### Sentry error reporting
 
@@ -49,54 +54,17 @@ Events cover service startup failures, request panics, temporary storage and dec
 
 Set `SENTRY_RELEASE` to the deployed revision, for example `detect-genre-service@<git-sha>`. The Compose environment defaults to `production` and samples 10% of inference traces. Native runs default to `development` and sample every inference trace. Set `SENTRY_TRACES_SAMPLE_RATE=0` to disable tracing or leave `SENTRY_DSN` empty to disable Sentry.
 
-### Esketit backend settings
-
-Set these in `/opt/esketit-compose/server.env` and apply them using Esketit's normal deployment workflow. Use the actual value from the detector's `.env` and restrict access to both files.
-
-```dotenv
-GENRE_SERVICE_URL=http://detect-genre-service:8080
-GENRE_SERVICE_TOKEN=<same generated secret as the detector>
-```
-
-`GENRE_SERVICE_URL` is the base URL. Esketit sends inference to `/v1/detect-genre`. Attach the main API container to the external bridge **in addition to** its existing networks. For example, if the Compose service is named `api` and normally uses the default network, its Compose configuration includes the following.
-
-```yaml
-services:
-  api:
-    networks:
-      - default
-      - esketit-genre
-networks:
-  esketit-genre:
-    external: true
-    name: esketit-genre
-```
-
-Create the bridge before applying that configuration, even if the detector will be installed later. Keep Esketit's startup, releases, public health check, playback, and uploads independent of inference. Only the background analysis path should call this service. The detector accepts work immediately when it has capacity, returns retryable errors when it cannot take work, and stores no jobs or results. Esketit keeps pending work on connection failures, timeouts, and transient responses, respects `Retry-After` on `503`, and resumes processing when the detector returns. The backend can later use a private HTTPS base URL for a detector on a separate host.
-
 ## Model files and runtime
 
 The production image pins Go **1.26.12**, Python **3.12.16** on Debian 12, and `essentia-tensorflow` **2.1b6.dev1389** with its bundled TensorFlow runtime. FFmpeg comes from Debian 12's package repositories and performs bounded MP3 decoding. The Compose target is `linux/amd64`, matching the published Linux Essentia wheel. See the [Essentia wheel release](https://pypi.org/project/essentia-tensorflow/2.1b6.dev1389/).
 
-The publicly available model weights are licensed **CC BY-NC-SA 4.0** for noncommercial use. Obtain a proprietary license from UPF's Music Technology Group for commercial use. Essentia's library has separate AGPLv3 and proprietary licensing terms. The weights and metadata are supplied at deployment time. See [Essentia licensing](https://essentia.upf.edu/licensing_information.html).
+The public weights use **CC BY-NC-SA 4.0** for noncommercial use. For commercial use, obtain a proprietary license from UPF's Music Technology Group and put all three files in `models/` before running `install`. Set `GENRE_MODELS_PATH` in `.env` to use another directory. The installer reuses files already present. Ensure supplied files are readable by container UID `10001`. Essentia's library has separate licensing terms. [Essentia licensing](https://essentia.upf.edu/licensing_information.html)
 
 | File | Version | SHA-256 of the public release |
 | --- | --- | --- |
-| `discogs-effnet-bs64-1.pb` | 1 | `3ed9af50d5367c0b9c795b294b00e7599e4943244f4cbd376869f3bfc87721b1` |
-| `genre_discogs400-discogs-effnet-1.pb` | 1 | `3885ba078a35249af94b8e5e4247689afac40deca4401a4bc888daf5a579c01c` |
-| `genre_discogs400-discogs-effnet-1.json` | 1 | `2d367319d9b782ffa10f69abf0e805b3ac4e10899025e5bdbaceda3919b243e0` |
-
-For a noncommercial local test, download the official files as follows.
-
-```sh
-mkdir -p models
-curl -fL -o models/discogs-effnet-bs64-1.pb \
-  https://essentia.upf.edu/models/music-style-classification/discogs-effnet/discogs-effnet-bs64-1.pb
-curl -fL -o models/genre_discogs400-discogs-effnet-1.pb \
-  https://essentia.upf.edu/models/classification-heads/genre_discogs400/genre_discogs400-discogs-effnet-1.pb
-curl -fL -o models/genre_discogs400-discogs-effnet-1.json \
-  https://essentia.upf.edu/models/classification-heads/genre_discogs400/genre_discogs400-discogs-effnet-1.json
-```
+| [`discogs-effnet-bs64-1.pb`](https://essentia.upf.edu/models/music-style-classification/discogs-effnet/discogs-effnet-bs64-1.pb) | 1 | `3ed9af50d5367c0b9c795b294b00e7599e4943244f4cbd376869f3bfc87721b1` |
+| [`genre_discogs400-discogs-effnet-1.pb`](https://essentia.upf.edu/models/classification-heads/genre_discogs400/genre_discogs400-discogs-effnet-1.pb) | 1 | `3885ba078a35249af94b8e5e4247689afac40deca4401a4bc888daf5a579c01c` |
+| [`genre_discogs400-discogs-effnet-1.json`](https://essentia.upf.edu/models/classification-heads/genre_discogs400/genre_discogs400-discogs-effnet-1.json) | 1 | `2d367319d9b782ffa10f69abf0e805b3ac4e10899025e5bdbaceda3919b243e0` |
 
 ### Preprocessing and scores
 
@@ -156,6 +124,8 @@ Set Compose overrides in `.env`. The required token is checked at startup and va
 | `GENRE_MEMORY_LIMIT` | `3g` | Container memory limit |
 | `GENRE_TMPFS_SIZE` | `512m` | Container temporary storage limit |
 
+Compose uses `GENRE_MEMORY_LIMIT` for both `mem_limit` and `memswap_limit`, which disables swap for the detector container. The host can use swap for other services. See [Docker's swap limits](https://docs.docker.com/engine/containers/resource_constraints/#prevent-a-container-from-using-swap).
+
 Each extra slot loads another copy of both models and can hold another upload and decoded WAV. At maximum stereo MP3 sample rate, PCM uses up to 384,000 bytes per decoded second per slot. Size temporary storage for uploads and PCM together when increasing concurrency or duration. The temporary filesystem counts toward the container memory limit.
 
 ## Build, test, and run locally
@@ -201,11 +171,10 @@ curl -fsS -H "Authorization: Bearer $GENRE_SERVICE_TOKEN" -H 'Content-Type: audi
   --data-binary @.smoke/tone.mp3 http://127.0.0.1:8080/v1/detect-genre
 ```
 
-To build the image and smoke test it without exposing a host port, complete the VPS prerequisites above in this checkout, then run the following. The MP3 fixture can be the generated tone above or another MP3 you are authorized to use.
+To build the image and smoke test it on the private network, run the following. The MP3 fixture can be the generated tone above or another MP3 you are authorized to use.
 
 ```sh
-docker compose build
-docker compose up -d --wait --wait-timeout 180
+./deploy/compose.sh install --build
 docker compose exec -T detect-genre-service python3.12 -c '
 import json, os, sys, urllib.request
 r = urllib.request.Request(
