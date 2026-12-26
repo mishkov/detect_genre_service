@@ -10,7 +10,7 @@ Run these commands on an Ubuntu 24.04 x86-64 VPS.
 sudo apt update &&
   sudo apt install -y docker.io docker-buildx docker-compose-v2 git python3 curl openssl &&
   git clone https://github.com/mishkov/detect_genre_service.git &&
-  cd detect-genre-service &&
+  cd detect_genre_service &&
   sudo ./deploy/compose.sh install
 ```
 
