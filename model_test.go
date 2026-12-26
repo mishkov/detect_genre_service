@@ -63,6 +63,7 @@ func TestRealModel(t *testing.T) {
 		code   string
 	}{
 		{"valid MP3", valid, 200, ""},
+		{"MP3 with trailing Lyrics3 and ID3v1 tags", append(bytes.Clone(valid), lyrics3Trailer(true)...), 200, ""},
 		{"invalid MP3", []byte("not an MP3"), 422, "invalid_audio"},
 		{"too short", toneFixture(t, 1), 422, "audio_too_short"},
 		{"too long", toneFixture(t, 8), 413, "audio_too_long"},

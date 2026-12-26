@@ -92,7 +92,9 @@ curl -fL -o models/genre_discogs400-discogs-effnet-1.json \
 
 ### Preprocessing and scores
 
-Go reserves a model slot before reading the body. FFmpeg decodes MPEG Layer III to temporary 32-bit PCM WAV at the source rate and channel count, capped at the configured maximum duration plus one second to detect over-limit audio. The worker checks the WAV sample count and rejects over-limit uploads before running the model. Essentia's `MonoLoader` converts PCM to mono at 16 kHz with `resampleQuality=4`. Discogs-EffNet produces patch embeddings from `PartitionedCall:1`. The classifier reads those embeddings at `serving_default_model_Placeholder` and returns per-patch scores at `PartitionedCall:0`. These follow the [official Essentia inference example](https://essentia.upf.edu/models.html#genre-discogs400).
+Go reserves a model slot before reading the body. Before decoding, it strips a recognized Lyrics3 v2 trailer from the temporary upload, including any ID3v1 tag that follows it. See the [Lyrics3 v2 specification](https://id3.org/Lyrics3v2).
+
+FFmpeg decodes MPEG Layer III to temporary 32-bit PCM WAV at the source rate and channel count, capped at the configured maximum duration plus one second to detect over-limit audio. The worker checks the WAV sample count and rejects over-limit uploads before running the model. Essentia's `MonoLoader` converts PCM to mono at 16 kHz with `resampleQuality=4`. Discogs-EffNet produces patch embeddings from `PartitionedCall:1`. The classifier reads those embeddings at `serving_default_model_Placeholder` and returns per-patch scores at `PartitionedCall:0`. These follow the [official Essentia inference example](https://essentia.upf.edu/models.html#genre-discogs400).
 
 Each label's track score is the arithmetic mean of its scores across the patches that Essentia emits. The model uses 128-frame patches, a 62-frame hop, and discards incomplete trailing patches. Scores are in `[0, 1]` and can sum to more than one across labels. The service sorts all 400 labels by descending score with ties in metadata order, preserving the full `Genre---Style` strings. Each local worker loads and warms both graphs on startup and holds them in memory across requests.
 
@@ -160,7 +162,7 @@ go vet ./...
 
 The default test suite uses a stub for inference and exercises authorization, successful responses, invalid and oversized requests, duration and timeout error mapping, and early overload responses on a real HTTP connection.
 
-With the model files in `models/`, Python 3.12 with a matching Essentia wheel, and FFmpeg on the path, run the opt-in end-to-end test. It synthesizes its own short MP3 tones and checks health, the ranked results against all 400 metadata labels, malformed audio, duration limits, and repeat inference.
+With the model files in `models/`, Python 3.12 with a matching Essentia wheel, and FFmpeg on the path, run the opt-in end-to-end test. It synthesizes its own short MP3 tones and checks health, the ranked results against all 400 metadata labels, trailing Lyrics3 metadata, malformed audio, duration limits, and repeat inference.
 
 ```sh
 python3.12 -m venv .venv
