@@ -55,7 +55,7 @@ func run() (runErr error) {
 	defer pool.close()
 
 	server := &http.Server{
-		Handler:           newHandler(cfg, pool, decodeMP3),
+		Handler:           newHandler(cfg, pool, decodeAudio),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      cfg.requestTimeout + 5*time.Second,
 		IdleTimeout:       30 * time.Second,

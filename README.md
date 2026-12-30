@@ -1,6 +1,6 @@
 # detect-genre-service
 
-A standalone, stateless HTTP service for Esketit Music. It takes an MP3 and returns ranked Discogs genre and style suggestions. Esketit submits tracks in the background, retains pending work, schedules retries, and saves track-to-genre relationships.
+A standalone, stateless HTTP service for Esketit Music. It takes audio encoded as MP3, AAC, FLAC, or PCM and returns ranked Discogs genre and style suggestions. Esketit submits tracks in the background, retains pending work, schedules retries, and saves track-to-genre relationships.
 
 ## Install on the VPS
 
@@ -56,7 +56,7 @@ Set `SENTRY_RELEASE` to the deployed revision, for example `detect-genre-service
 
 ## Model files and runtime
 
-The production image pins Go **1.26.12**, Python **3.12.16** on Debian 12, and `essentia-tensorflow` **2.1b6.dev1389** with its bundled TensorFlow runtime. FFmpeg comes from Debian 12's package repositories and performs bounded MP3 decoding. The Compose target is `linux/amd64`, matching the published Linux Essentia wheel. See the [Essentia wheel release](https://pypi.org/project/essentia-tensorflow/2.1b6.dev1389/).
+The production image pins Go **1.26.12**, Python **3.12.16** on Debian 12, and `essentia-tensorflow` **2.1b6.dev1389** with its bundled TensorFlow runtime. FFmpeg comes from Debian 12's package repositories and performs bounded audio decoding. The Compose target is `linux/amd64`, matching the published Linux Essentia wheel. See the [Essentia wheel release](https://pypi.org/project/essentia-tensorflow/2.1b6.dev1389/).
 
 The public weights use **CC BY-NC-SA 4.0** for noncommercial use. For commercial use, obtain a proprietary license from UPF's Music Technology Group and put all three files in `models/` before running `install`. Set `GENRE_MODELS_PATH` in `.env` to use another directory. The installer reuses files already present. Ensure supplied files are readable by container UID `10001`. Essentia's library has separate licensing terms. [Essentia licensing](https://essentia.upf.edu/licensing_information.html)
 
@@ -68,9 +68,9 @@ The public weights use **CC BY-NC-SA 4.0** for noncommercial use. For commercial
 
 ### Preprocessing and scores
 
-Go reserves a model slot before reading the body. Before decoding, it strips a recognized Lyrics3 v2 trailer from the temporary upload, including any ID3v1 tag that follows it. See the [Lyrics3 v2 specification](https://id3.org/Lyrics3v2).
+Go reserves a model slot before reading the body. The temporary upload has no file extension. FFmpeg identifies the container from the uploaded bytes, using explicit demuxer, audio decoder, and local-file protocol allowlists. Before decoding, Go strips a recognized Lyrics3 v2 trailer only when FFmpeg confirms that the upload is an MP3, including any ID3v1 tag that follows it. See the [Lyrics3 v2 specification](https://id3.org/Lyrics3v2).
 
-FFmpeg decodes MPEG Layer III to temporary 32-bit PCM WAV at the source rate and channel count, capped at the configured maximum duration plus one second to detect over-limit audio. The worker checks the WAV sample count and rejects over-limit uploads before running the model. Essentia's `MonoLoader` converts PCM to mono at 16 kHz with `resampleQuality=4`. Discogs-EffNet produces patch embeddings from `PartitionedCall:1`. The classifier reads those embeddings at `serving_default_model_Placeholder` and returns per-patch scores at `PartitionedCall:0`. These follow the [official Essentia inference example](https://essentia.upf.edu/models.html#genre-discogs400).
+FFmpeg strictly decodes the first audio stream to temporary signed 32-bit little-endian PCM WAV at the source rate and channel count, without an intermediate lossy encoding. Output is capped at the configured maximum duration plus one second to detect over-limit audio. The worker checks the WAV sample count and rejects over-limit uploads before running the model. Essentia's `MonoLoader` converts PCM to mono at 16 kHz with `resampleQuality=4`. Discogs-EffNet produces patch embeddings from `PartitionedCall:1`. The classifier reads those embeddings at `serving_default_model_Placeholder` and returns per-patch scores at `PartitionedCall:0`. These follow the [official Essentia inference example](https://essentia.upf.edu/models.html#genre-discogs400).
 
 Each label's track score is the arithmetic mean of its scores across the patches that Essentia emits. The model uses 128-frame patches, a 62-frame hop, and discards incomplete trailing patches. Scores are in `[0, 1]` and can sum to more than one across labels. The service sorts all 400 labels by descending score with ties in metadata order, preserving the full `Genre---Style` strings. Each local worker loads and warms both graphs on startup and holds them in memory across requests.
 
@@ -78,7 +78,21 @@ Each label's track score is the arithmetic mean of its scores across the patches
 
 `GET /healthz` returns `200` with `status: "ready"` and `model_version` once a worker has loaded both graphs and completed warm-up. It returns `503` if no worker is ready. A busy but working model still reports ready. This endpoint requires no token.
 
-`POST /v1/detect-genre` takes raw MP3 bytes. Set `Content-Type: audio/mpeg` and `Authorization: Bearer <token>`. Requests require at least 2.1 seconds of decodable audio. An abbreviated response looks like this.
+`POST /v1/detect-genre` takes raw audio file bytes. Set `Authorization: Bearer <token>` and one of the following supported Content-Type values:
+
+| Audio format | Content-Type |
+| --- | --- |
+| MP3 (MPEG Layer III) | `audio/mpeg`, `audio/mp3` |
+| AAC in M4A/MP4 | `audio/mp4`, `audio/m4a`, `audio/x-m4a` |
+| Raw AAC (ADTS) | `audio/aac`, `audio/x-aac` |
+| FLAC | `audio/flac`, `audio/x-flac` |
+| PCM in WAV | `audio/wav`, `audio/x-wav`, `audio/wave`, `audio/vnd.wave` |
+
+Existing clients can continue sending `Content-Type: audio/mpeg` for any supported format. The header and filename do not select the decoder, and a mismatch between an accepted Content-Type and the actual supported audio is allowed. Send the original file bytes, not multipart data or a compressed HTTP request body.
+
+The allowed FFmpeg demuxers are MP3, AAC (ADTS), FLAC, WAV, and the shared MOV/MP4/M4A demuxer (including its 3GP, 3G2 and MJ2 aliases). Allowed audio codecs are MP3, AAC, FLAC, and linear PCM (8-bit, signed 16/24/32/64-bit integers, and 32/64-bit floats, including the supported big-endian variants). Other codecs such as ALAC, Opus, and Vorbis, other containers such as Ogg, and headerless PCM are not supported. Requests require at least 2.1 seconds of decodable audio.
+
+An abbreviated response looks like this.
 
 ```json
 {
@@ -98,8 +112,8 @@ Errors use `{"error":{"code":"…","message":"…"}}`.
 | 401 | `unauthorized` | Missing or invalid bearer token |
 | 408 | `upload_timeout` | Upload exceeded the request deadline |
 | 413 | `input_too_large`, `audio_too_long` | Upload byte limit or decoded duration limit exceeded |
-| 415 | `unsupported_media_type` | Expected raw `audio/mpeg` |
-| 422 | `invalid_audio`, `audio_too_short` | Undecodable MP3, unsupported codec, or insufficient decoded audio |
+| 415 | `unsupported_media_type` | Missing or unsupported Content-Type, or non-identity Content-Encoding |
+| 422 | `invalid_audio`, `audio_too_short` | Undecodable audio, unsupported codec or container, or insufficient decoded audio |
 | 500 | `internal_error` | Local decoder or temporary storage failure |
 | 503 | `busy`, `model_unavailable` | All workers occupied, warming up, or unavailable. Retry after the number of seconds in `Retry-After`. |
 | 504 | `analysis_timeout` | Decoding or inference exceeded the request deadline |
@@ -114,7 +128,7 @@ Set Compose overrides in `.env`. The required token is checked at startup and va
 | --- | --- | --- |
 | `GENRE_SERVICE_TOKEN` | Required | Shared bearer secret |
 | `GENRE_CONCURRENCY` | `1` | Number of independent model workers and active request slots |
-| `GENRE_MAX_INPUT_BYTES` | `33554432` | Maximum MP3 size, 32 MiB |
+| `GENRE_MAX_INPUT_BYTES` | `33554432` | Maximum uploaded audio file size, 32 MiB |
 | `GENRE_MAX_AUDIO_SECONDS` | `600` | Maximum decoded duration in seconds |
 | `GENRE_REQUEST_TIMEOUT_SECONDS` | `120` | Whole-request processing deadline |
 | `GENRE_MODEL_STARTUP_TIMEOUT_SECONDS` | `90` | Time allowed per worker warm-up |
@@ -126,7 +140,7 @@ Set Compose overrides in `.env`. The required token is checked at startup and va
 
 Compose uses `GENRE_MEMORY_LIMIT` for both `mem_limit` and `memswap_limit`, which disables swap for the detector container. The host can use swap for other services. See [Docker's swap limits](https://docs.docker.com/engine/containers/resource_constraints/#prevent-a-container-from-using-swap).
 
-Each extra slot loads another copy of both models and can hold another upload and decoded WAV. At maximum stereo MP3 sample rate, PCM uses up to 384,000 bytes per decoded second per slot. Size temporary storage for uploads and PCM together when increasing concurrency or duration. The temporary filesystem counts toward the container memory limit.
+Each extra slot loads another copy of both models and can hold another upload and decoded WAV. PCM uses 4 bytes per sample per channel (for example, 384,000 bytes per second for 48 kHz stereo or 768,000 bytes per second for 96 kHz stereo). High-sample-rate or multichannel recordings can therefore require more temporary storage than MP3, even within the same upload and duration limits. Size temporary storage for uploads and PCM together when increasing concurrency or duration or analyzing such recordings. The temporary filesystem counts toward the container memory limit.
 
 ## Build, test, and run locally
 
@@ -138,9 +152,9 @@ go test -race ./...
 go vet ./...
 ```
 
-The default test suite uses a stub for inference and exercises authorization, successful responses, invalid and oversized requests, duration and timeout error mapping, and early overload responses on a real HTTP connection.
+The default test suite uses a stub for inference and exercises authorization, successful responses, invalid and oversized requests, duration and timeout error mapping, and early overload responses on a real HTTP connection. With FFmpeg on the path, it also generates and decodes MP3, FLAC, M4A/AAC, raw AAC and 24-bit PCM WAV tone fixtures, checks the PCM output and duration cap, mismatched MIME types and filenames, Lyrics3 handling, embedded cover art, and rejection of unsupported formats and codecs. The FFmpeg integration tests are skipped if FFmpeg is unavailable.
 
-With the model files in `models/`, Python 3.12 with a matching Essentia wheel, and FFmpeg on the path, run the opt-in end-to-end test. It synthesizes its own short MP3 tones and checks health, the ranked results against all 400 metadata labels, trailing Lyrics3 metadata, malformed audio, duration limits, and repeat inference.
+With the model files in `models/`, Python 3.12 with a matching Essentia wheel, and FFmpeg on the path, run the opt-in end-to-end test. It synthesizes its own short tones in all five supported containers and checks health, the ranked results against all 400 metadata labels, trailing Lyrics3 metadata, malformed audio, duration limits, and repeat inference. All formats are sent with the legacy `audio/mpeg` Content-Type.
 
 ```sh
 python3.12 -m venv .venv

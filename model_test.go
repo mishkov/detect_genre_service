@@ -4,12 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,19 +29,15 @@ func TestRealModel(t *testing.T) {
 	defer cancel()
 	pool := startPool(ctx, cfg)
 	defer pool.close()
-	server := httptest.NewServer(newHandler(cfg, pool, decodeMP3))
-	defer server.Close()
-	client := server.Client()
-	client.Timeout = cfg.requestTimeout + 5*time.Second
+	// Exercise the real HTTP handler, decoder and worker without binding a
+	// socket. TestOverloadRespondsBeforeUpload covers actual HTTP transport.
+	handler := newHandler(cfg, pool, decodeAudio)
 	waitForModel(t, pool, cfg.startupTimeout)
 
-	response, err := client.Get(server.URL + "/healthz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != 200 {
-		t.Fatalf("health returned %s", response.Status)
+	health := httptest.NewRecorder()
+	handler.ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if health.Code != http.StatusOK {
+		t.Fatalf("health returned %d: %s", health.Code, health.Body)
 	}
 
 	var metadata struct{ Classes []string }
@@ -64,29 +57,26 @@ func TestRealModel(t *testing.T) {
 	}{
 		{"valid MP3", valid, 200, ""},
 		{"MP3 with trailing Lyrics3 and ID3v1 tags", append(bytes.Clone(valid), lyrics3Trailer(true)...), 200, ""},
+		{"FLAC", encodedToneFixture(t, 4, "flac", "flac"), 200, ""},
+		{"AAC in M4A", encodedToneFixture(t, 4, "ipod", "aac"), 200, ""},
+		{"raw AAC", encodedToneFixture(t, 4, "adts", "aac"), 200, ""},
+		{"24-bit PCM WAV", encodedToneFixture(t, 3, "wav", "pcm_s24le"), 200, ""},
 		{"invalid MP3", []byte("not an MP3"), 422, "invalid_audio"},
 		{"too short", toneFixture(t, 1), 422, "audio_too_short"},
 		{"too long", toneFixture(t, 8), 413, "audio_too_long"},
+		{"FLAC too short", encodedToneFixture(t, 1, "flac", "flac"), 422, "audio_too_short"},
+		{"FLAC too long", encodedToneFixture(t, 8, "flac", "flac"), 413, "audio_too_long"},
 		{"valid MP3 again", valid, 200, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			query, err := http.NewRequest(http.MethodPost, server.URL+"/v1/detect-genre", bytes.NewReader(tc.audio))
-			if err != nil {
-				t.Fatal(err)
-			}
+			query := httptest.NewRequest(http.MethodPost, "/v1/detect-genre", bytes.NewReader(tc.audio))
 			query.Header.Set("Authorization", "Bearer "+testToken)
 			query.Header.Set("Content-Type", "audio/mpeg")
-			res, err := client.Do(query)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer res.Body.Close()
-			payload, err := io.ReadAll(res.Body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if res.StatusCode != tc.status {
-				t.Fatalf("got %s: %.200s", res.Status, payload)
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, query)
+			payload := res.Body.Bytes()
+			if res.Code != tc.status {
+				t.Fatalf("got %d: %.200s", res.Code, payload)
 			}
 			if tc.code != "" {
 				var body map[string]apiError
@@ -117,17 +107,7 @@ func waitForModel(t *testing.T, pool *modelPool, timeout time.Duration) {
 
 func toneFixture(t *testing.T, seconds int) []byte {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "tone.mp3")
-	tone := fmt.Sprintf("sine=frequency=440:sample_rate=44100:duration=%d", seconds)
-	cmd := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", tone, "-ac", "2", "-c:a", "libmp3lame", path)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("generate tone fixture: %v: %s", err, output)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
+	return encodedToneFixture(t, seconds, "mp3", "libmp3lame")
 }
 
 func assertRealRanking(t *testing.T, body detection, labels []string) {

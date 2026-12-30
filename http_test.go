@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -119,7 +121,9 @@ func TestInvalidRequests(t *testing.T) {
 		status      int
 		code        string
 	}{
-		{"wrong type", "test MP3", "audio/wav", false, 415, "unsupported_media_type"},
+		{"wrong type", "test MP3", "audio/ogg", false, 415, "unsupported_media_type"},
+		{"missing type", "test MP3", "", false, 415, "unsupported_media_type"},
+		{"malformed type", "test MP3", "audio/mpeg; invalid", false, 415, "unsupported_media_type"},
 		{"empty", "", "audio/mpeg", false, 400, "empty_body"},
 		{"invalid MP3", "not audio", "audio/mpeg", false, 422, "invalid_audio"},
 		{"length exceeds limit", strings.Repeat("x", 17), "audio/mpeg", false, 413, "input_too_large"},
@@ -140,6 +144,83 @@ func TestInvalidRequests(t *testing.T) {
 				t.Fatalf("got %d %s", w.Code, w.Body)
 			}
 		})
+	}
+}
+
+func TestDetectSupportedAudio(t *testing.T) {
+	requireFFmpeg(t)
+	mp3 := encodedToneFixture(t, 3, "mp3", "libmp3lame")
+	m4a := encodedToneFixture(t, 3, "ipod", "aac")
+	flac := encodedToneFixture(t, 3, "flac", "flac")
+	aac := encodedToneFixture(t, 3, "adts", "aac")
+	wav := encodedToneFixture(t, 3, "wav", "pcm_s24le")
+	for _, tc := range []struct {
+		name, contentType string
+		audio             []byte
+		status            int
+	}{
+		{"MP3", "audio/mpeg", mp3, 200},
+		{"legacy MIME with M4A", "audio/mpeg", m4a, 200},
+		{"legacy MIME with FLAC", "audio/mpeg", flac, 200},
+		{"legacy MIME with WAV", "audio/mpeg", wav, 200},
+		{"AAC", "audio/aac", aac, 200},
+		{"M4A", "audio/mp4", m4a, 200},
+		{"FLAC", "audio/flac", flac, 200},
+		{"WAV", "audio/wav", wav, 200},
+		{"mismatched supported MIME", "audio/flac", aac, 200},
+		{"unsupported codec", "audio/mp4", encodedToneFixture(t, 3, "ipod", "alac"), 422},
+		{"invalid audio", "audio/mpeg", []byte("invalid audio"), 422},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.maxInputBytes = 1 << 20
+			var decodedPath string
+			pool := stubPool{make(chan struct{}, 1), func(_ context.Context, path string) ([]genre, error) {
+				decodedPath = path
+				assertDecodedPCM(t, path)
+				return []genre{{"Electronic---Deep House", 0.6}}, nil
+			}}
+			r := httptest.NewRequest(http.MethodPost, "/v1/detect-genre", bytes.NewReader(tc.audio))
+			r.Header.Set("Authorization", "Bearer "+testToken)
+			r.Header.Set("Content-Type", tc.contentType)
+			r.Header.Set("Content-Disposition", `attachment; filename="track.mp3"`)
+			w := httptest.NewRecorder()
+			newHandler(cfg, pool, decodeAudio).ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("got %d %s", w.Code, w.Body)
+			}
+			if tc.status == 200 {
+				if decodedPath == "" {
+					t.Fatal("model did not receive decoded PCM")
+				}
+				if _, err := os.Stat(filepath.Dir(decodedPath)); !os.IsNotExist(err) {
+					t.Fatalf("temporary directory was not removed: %v", err)
+				}
+			} else {
+				var body map[string]apiError
+				if decodedPath != "" || json.Unmarshal(w.Body.Bytes(), &body) != nil ||
+					body["error"].Code != "invalid_audio" {
+					t.Fatalf("unexpected invalid audio response: %s", w.Body)
+				}
+			}
+			if len(pool.capacity) != 0 {
+				t.Fatal("inference slot was not released")
+			}
+		})
+	}
+}
+
+func TestContentEncodingRejected(t *testing.T) {
+	handler := newHandler(testConfig(), stubPool{}, nil)
+	for _, encoding := range [][]string{{"gzip"}, {"identity", "identity"}} {
+		r := post("test MP3")
+		r.Header["Content-Encoding"] = encoding
+		r.Body = unreadableBody{t}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("got %d %s", w.Code, w.Body)
+		}
 	}
 }
 

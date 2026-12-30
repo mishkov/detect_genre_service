@@ -85,17 +85,17 @@ func (s service) detect(w http.ResponseWriter, r *http.Request) {
 	}
 	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	encoding := r.Header.Values("Content-Encoding")
-	if err != nil || contentType != "audio/mpeg" ||
+	if err != nil || !supportedContentType(contentType) ||
 		(len(encoding) != 0 && (len(encoding) != 1 || !strings.EqualFold(encoding[0], "identity"))) {
-		reject(http.StatusUnsupportedMediaType, "unsupported_media_type", "Send raw MP3 bytes with Content-Type audio/mpeg")
+		reject(http.StatusUnsupportedMediaType, "unsupported_media_type", "Send raw audio bytes with a supported audio Content-Type")
 		return
 	}
 	if r.ContentLength > s.cfg.maxInputBytes {
-		reject(http.StatusRequestEntityTooLarge, "input_too_large", "MP3 exceeds the upload size limit")
+		reject(http.StatusRequestEntityTooLarge, "input_too_large", "Audio exceeds the upload size limit")
 		return
 	}
 	if r.ContentLength == 0 {
-		reject(http.StatusBadRequest, "empty_body", "MP3 request body is empty")
+		reject(http.StatusBadRequest, "empty_body", "Audio request body is empty")
 		return
 	}
 
@@ -129,7 +129,7 @@ func (s service) detect(w http.ResponseWriter, r *http.Request) {
 			reportError(ctx, "remove_upload_directory", err)
 		}
 	}()
-	input := filepath.Join(dir, "upload.mp3")
+	input := filepath.Join(dir, "upload")
 	audio, err := os.OpenFile(input, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		reportError(ctx, "create_upload", err)
@@ -150,19 +150,19 @@ func (s service) detect(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case errors.As(copyErr, &tooLarge):
-		reject(http.StatusRequestEntityTooLarge, "input_too_large", "MP3 exceeds the upload size limit")
+		reject(http.StatusRequestEntityTooLarge, "input_too_large", "Audio exceeds the upload size limit")
 		return
 	case (errors.As(copyErr, &netErr) && netErr.Timeout()) || errors.Is(ctx.Err(), context.DeadlineExceeded):
-		reject(http.StatusRequestTimeout, "upload_timeout", "MP3 upload exceeded the request deadline")
+		reject(http.StatusRequestTimeout, "upload_timeout", "Audio upload exceeded the request deadline")
 		return
 	case closeErr != nil || fileWriteFailed:
 		reject(http.StatusInternalServerError, "internal_error", "Temporary storage is unavailable")
 		return
 	case copyErr != nil:
-		reject(http.StatusBadRequest, "invalid_body", "Could not read the MP3 request body")
+		reject(http.StatusBadRequest, "invalid_body", "Could not read the audio request body")
 		return
 	case n == 0:
-		writeError(w, http.StatusBadRequest, "empty_body", "MP3 request body is empty")
+		writeError(w, http.StatusBadRequest, "empty_body", "Audio request body is empty")
 		return
 	}
 
@@ -175,7 +175,7 @@ func (s service) detect(w http.ResponseWriter, r *http.Request) {
 			}
 			writeError(w, http.StatusGatewayTimeout, "analysis_timeout", "Audio analysis exceeded the request deadline")
 		case errors.Is(err, errInvalidAudio):
-			writeError(w, http.StatusUnprocessableEntity, "invalid_audio", "Could not decode a valid MP3 stream")
+			writeError(w, http.StatusUnprocessableEntity, "invalid_audio", "Could not decode a valid supported audio stream")
 		default:
 			reportError(ctx, "decode_audio", err)
 			writeError(w, http.StatusInternalServerError, "internal_error", "Audio decoder is unavailable")
@@ -192,12 +192,27 @@ func (s service) detect(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, errAudioTooLong):
 		writeError(w, http.StatusRequestEntityTooLarge, "audio_too_long", "Decoded audio exceeds the duration limit")
 	case errors.Is(err, errAudioTooShort):
-		writeError(w, http.StatusUnprocessableEntity, "audio_too_short", "MP3 must contain at least 2.1 seconds of decodable audio")
+		writeError(w, http.StatusUnprocessableEntity, "audio_too_short", "Audio must contain at least 2.1 seconds of decodable audio")
 	case err != nil:
 		reportError(ctx, "predict_genre", err)
 		s.unavailable(w, "model_unavailable", "The model worker could not complete the analysis")
 	default:
 		writeJSON(w, http.StatusOK, detection{ModelVersion: modelVersion, Genres: genres})
+	}
+}
+
+// Content-Type is an admission check, not a decoder selection. In particular,
+// legacy callers can continue sending audio/mpeg for any supported audio.
+func supportedContentType(contentType string) bool {
+	switch contentType {
+	case "audio/mpeg", "audio/mp3",
+		"audio/mp4", "audio/m4a", "audio/x-m4a",
+		"audio/aac", "audio/x-aac",
+		"audio/flac", "audio/x-flac",
+		"audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave":
+		return true
+	default:
+		return false
 	}
 }
 
